@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.PerfilDL" parent="Theme.Material3.DayNight.NoActionBar" />
+    <color name="ic_bg">#E53950</color>
+</resources>
