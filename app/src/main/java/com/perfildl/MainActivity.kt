@@ -2,8 +2,10 @@ package com.perfildl
 
 import android.Manifest
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.DocumentsContract
 import android.view.View
 import android.widget.Button
 import android.widget.CheckBox
@@ -16,6 +18,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.content.edit
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
@@ -26,7 +29,27 @@ import java.io.File
 
 class MainActivity : AppCompatActivity() {
 
+    companion object {
+        private const val PREF_FOLDER = "carpeta"
+        private const val PREF_TREE = "destino"
+
+        /** Texto legible para una carpeta elegida: "Memoria interna / Movies/TikTok" o "Tarjeta SD / Videos". */
+        fun describeTree(uri: Uri?): String {
+            if (uri == null) return "Galería (Películas/PerfilDL)"
+            return try {
+                val id = DocumentsContract.getTreeDocumentId(uri)   // p. ej. "primary:Movies" o "1A2B-3C4D:Videos"
+                val where = if (id.substringBefore(':') == "primary") "Memoria interna" else "Tarjeta SD"
+                val path = id.substringAfter(':', "")
+                if (path.isEmpty()) where else "$where / $path"
+            } catch (e: Exception) {
+                uri.toString()
+            }
+        }
+    }
+
     private lateinit var input: EditText
+    private lateinit var folderName: EditText
+    private lateinit var destLabel: TextView
     private lateinit var audioOnly: CheckBox
     private lateinit var btnStart: Button
     private lateinit var btnCancel: Button
@@ -36,7 +59,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var logScroll: ScrollView
     private lateinit var cookiesStatus: TextView
 
+    private val prefs by lazy { getSharedPreferences("ajustes", MODE_PRIVATE) }
     private val cookiesFile get() = File(filesDir, DownloadService.COOKIES)
+
+    private var tree: Uri?
+        get() = prefs.getString(PREF_TREE, null)?.let(Uri::parse)
+        set(value) = prefs.edit { putString(PREF_TREE, value?.toString()) }
 
     private val pickCookies = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@registerForActivityResult
@@ -49,6 +77,21 @@ class MainActivity : AppCompatActivity() {
             toast("No se pudo leer el archivo: ${e.message}")
         }
         refreshCookies()
+    }
+
+    /** Selector de carpetas de Android: permite elegir memoria interna o tarjeta SD. */
+    private val pickFolder = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri == null) return@registerForActivityResult
+        val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        try {
+            contentResolver.takePersistableUriPermission(uri, flags)
+            tree?.takeIf { it != uri }?.let { old -> releasePermission(old) }
+            tree = uri
+            toast("Se guardará en: ${describeTree(uri)}")
+        } catch (e: Exception) {
+            toast("No se pudo usar esa carpeta: ${e.message}")
+        }
+        refreshDestination()
     }
 
     private val askNotifications =
@@ -67,6 +110,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         input = findViewById(R.id.input)
+        folderName = findViewById(R.id.folderName)
+        destLabel = findViewById(R.id.destLabel)
         audioOnly = findViewById(R.id.audioOnly)
         btnStart = findViewById(R.id.btnStart)
         btnCancel = findViewById(R.id.btnCancel)
@@ -76,6 +121,8 @@ class MainActivity : AppCompatActivity() {
         logScroll = findViewById(R.id.logScroll)
         cookiesStatus = findViewById(R.id.cookiesStatus)
 
+        folderName.setText(prefs.getString(PREF_FOLDER, ""))
+
         btnStart.setOnClickListener { startDownload() }
         btnCancel.setOnClickListener {
             startService(Intent(this, DownloadService::class.java).setAction(DownloadService.ACTION_CANCEL))
@@ -84,6 +131,12 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.startForegroundService(
                 this, Intent(this, DownloadService::class.java).setAction(DownloadService.ACTION_UPDATE)
             )
+        }
+        findViewById<Button>(R.id.btnPickFolder).setOnClickListener { pickFolder.launch(tree) }
+        findViewById<Button>(R.id.btnGallery).setOnClickListener {
+            tree?.let { releasePermission(it) }
+            tree = null
+            refreshDestination()
         }
         findViewById<Button>(R.id.btnCookies).setOnClickListener {
             pickCookies.launch(arrayOf("text/plain", "*/*"))
@@ -109,6 +162,16 @@ class MainActivity : AppCompatActivity() {
         observeState()
     }
 
+    override fun onResume() {
+        super.onResume()
+        refreshDestination()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        prefs.edit { putString(PREF_FOLDER, folderName.text.toString().trim()) }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleShare(intent)
@@ -129,10 +192,14 @@ class MainActivity : AppCompatActivity() {
             toast("Pega al menos un enlace de perfil o vídeo")
             return
         }
+        val folder = folderName.text.toString().trim()
+        prefs.edit { putString(PREF_FOLDER, folder) }
         val i = Intent(this, DownloadService::class.java)
             .setAction(DownloadService.ACTION_START)
             .putStringArrayListExtra(DownloadService.EXTRA_URLS, ArrayList(urls))
             .putExtra(DownloadService.EXTRA_AUDIO, audioOnly.isChecked)
+            .putExtra(DownloadService.EXTRA_FOLDER, folder)
+            .putExtra(DownloadService.EXTRA_TREE, tree?.toString())
         ContextCompat.startForegroundService(this, i)
     }
 
@@ -174,6 +241,24 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    /** Muestra el destino actual; si se perdió el permiso (p. ej. tarjeta SD retirada) vuelve a la galería. */
+    private fun refreshDestination() {
+        val t = tree
+        if (t != null && contentResolver.persistedUriPermissions.none { it.uri == t && it.isWritePermission }) {
+            tree = null
+            toast("Ya no hay acceso a la carpeta elegida; se usará la galería")
+        }
+        destLabel.text = "Guardar en: ${describeTree(tree)}"
+    }
+
+    private fun releasePermission(uri: Uri) {
+        try {
+            contentResolver.releasePersistableUriPermission(
+                uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            )
+        } catch (_: Exception) { }
     }
 
     private fun refreshCookies() {

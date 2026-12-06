@@ -18,6 +18,10 @@ Abre la carpeta con Android Studio → menú **Build → Build App Bundle(s) / A
 ## Uso
 - Pega el enlace del perfil, por ejemplo `https://www.tiktok.com/@usuario`, o escribe solo `@usuario`.
 - Puedes pegar varios enlaces (uno por línea) o usar **Compartir → PerfilDL** desde TikTok/Instagram/Facebook.
+- **Nombre de la carpeta**: escribe el que quieras. Si lo dejas vacío, se usa el nombre de usuario del perfil.
+- **Elegir carpeta / SD**: abre el selector de Android. En su menú (☰) puedes elegir la memoria interna
+  o la tarjeta SD y cualquier carpeta dentro. **Usar galería** vuelve al destino por defecto.
+  Si quitas la tarjeta SD, la app avisa y guarda en la galería.
 - La descarga sigue en segundo plano y la puedes cancelar desde la notificación.
 - La app recuerda lo ya descargado: si vuelves a pasar el mismo perfil, solo baja los vídeos nuevos.
 - Si algo deja de funcionar, pulsa **Actualizar yt-dlp** (las plataformas cambian a menudo).

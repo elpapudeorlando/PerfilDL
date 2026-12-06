@@ -28,8 +28,48 @@
         android:hint="https://www.tiktok.com/@usuario"
         android:importantForAutofill="no"
         android:inputType="textMultiLine|textUri"
-        android:maxLines="6"
-        android:minLines="3" />
+        android:maxLines="5"
+        android:minLines="2" />
+
+    <EditText
+        android:id="@+id/folderName"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:hint="Nombre de la carpeta (vacío = nombre del perfil)"
+        android:importantForAutofill="no"
+        android:inputType="text"
+        android:maxLength="60"
+        android:singleLine="true" />
+
+    <TextView
+        android:id="@+id/destLabel"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
+        android:textAppearance="?attr/textAppearanceBodyMedium" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal">
+
+        <Button
+            android:id="@+id/btnPickFolder"
+            style="?attr/materialButtonOutlinedStyle"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="8dp"
+            android:layout_weight="1"
+            android:text="Elegir carpeta / SD" />
+
+        <Button
+            android:id="@+id/btnGallery"
+            style="?attr/materialButtonOutlinedStyle"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="Usar galería" />
+    </LinearLayout>
 
     <CheckBox
         android:id="@+id/audioOnly"

@@ -15,6 +15,7 @@ import android.provider.MediaStore
 import android.webkit.MimeTypeMap
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.documentfile.provider.DocumentFile
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.CoroutineScope
@@ -35,6 +36,8 @@ class DownloadService : Service() {
         const val ACTION_UPDATE = "com.perfildl.UPDATE"
         const val EXTRA_URLS = "urls"
         const val EXTRA_AUDIO = "audio"
+        const val EXTRA_FOLDER = "folder"      // nombre de carpeta elegido por el usuario (opcional)
+        const val EXTRA_TREE = "tree"          // carpeta de destino elegida (opcional, URI de SAF)
         const val ARCHIVE = "descargados.txt"
         const val COOKIES = "cookies.txt"
         const val FOLDER = "PerfilDL"
@@ -42,6 +45,10 @@ class DownloadService : Service() {
         private const val CHANNEL = "descargas"
         private const val NOTIF_ID = 1
         private const val PROCESS_ID = "perfildl"
+
+        /** Quita caracteres no válidos en nombres de carpeta y limita la longitud. */
+        fun cleanName(name: String): String =
+            name.replace(Regex("""[\\/:*?"<>|\u0000-\u001F]"""), "_").trim().trim('.').take(60)
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -67,8 +74,10 @@ class DownloadService : Service() {
                 val urls = intent.getStringArrayListExtra(EXTRA_URLS).orEmpty()
                 if (urls.isEmpty()) return START_NOT_STICKY
                 val audio = intent.getBooleanExtra(EXTRA_AUDIO, false)
+                val folder = cleanName(intent.getStringExtra(EXTRA_FOLDER).orEmpty())
+                val tree = intent.getStringExtra(EXTRA_TREE)?.let(Uri::parse)
                 goForeground("Preparando descarga…")
-                scope.launch { download(urls, audio); finish() }
+                scope.launch { download(urls, audio, folder, tree); finish() }
             }
         }
         return START_NOT_STICKY
@@ -76,7 +85,7 @@ class DownloadService : Service() {
 
     // ---------------------------------------------------------------- descarga
 
-    private fun download(urls: List<String>, audioOnly: Boolean) {
+    private fun download(urls: List<String>, audioOnly: Boolean, folder: String, tree: Uri?) {
         DownloadState.running.value = true
         DownloadState.progress.value = -1f
         DownloadState.append("── Empezando: ${urls.size} enlace(s)")
@@ -84,12 +93,11 @@ class DownloadService : Service() {
         val tmp = File(getExternalFilesDir(null) ?: filesDir, "tmp").apply { mkdirs() }
         val cookies = File(filesDir, COOKIES)
 
+        // Carpeta: la que escribió el usuario, o el nombre de usuario del perfil (@usuario, corto).
+        val dir = folder.ifEmpty { "%(uploader,channel,uploader_id)s" }
+
         val req = YoutubeDLRequest(urls).apply {
-            // Una carpeta por perfil: PerfilDL/<usuario>/<fecha>_<título>_<id>.mp4
-            addOption(
-                "-o",
-                "${tmp.absolutePath}/%(uploader_id,uploader,channel)s/%(upload_date)s_%(title).50B_%(id)s.%(ext)s"
-            )
+            addOption("-o", "${tmp.absolutePath}/$dir/%(upload_date)s_%(title).40B_%(id)s.%(ext)s")
             addOption("--windows-filenames")
             addOption("--ignore-errors")              // un vídeo fallido no detiene el resto
             addOption("--no-mtime")
@@ -122,8 +130,7 @@ class DownloadService : Service() {
             val msg = e.message.orEmpty().lines().filter { it.contains("ERROR") }.takeLast(8)
             DownloadState.append(if (msg.isEmpty()) "Error: ${e.message}" else msg.joinToString("\n"))
         } finally {
-            val n = moveToGallery(tmp)
-            DownloadState.append("📁 $n archivo(s) guardados en $FOLDER (Películas / Música / Imágenes)")
+            saveOutputs(tmp, tree)
             DownloadState.progress.value = -1f
             DownloadState.running.value = false
         }
@@ -144,46 +151,97 @@ class DownloadService : Service() {
         }
     }
 
-    // ------------------------------------------- mover a la galería / almacenamiento
+    // ------------------------------------------------------ guardar los archivos
 
-    /** Copia los archivos terminados a la galería del móvil y los borra de la carpeta temporal. */
-    private fun moveToGallery(root: File): Int {
-        val partial = Regex(""".*\.(part|ytdl|temp)$|.*\.f\d+\.\w+$|.*\.part-Frag\d+.*""")
-        var count = 0
-        root.walkTopDown()
-            .filter { it.isFile && !partial.matches(it.name) }
-            .toList()
-            .forEach { f ->
-                val sub = f.parentFile?.relativeTo(root)?.path.orEmpty()
-                val mime = MimeTypeMap.getSingleton()
-                    .getMimeTypeFromExtension(f.extension.lowercase()) ?: "application/octet-stream"
-                val (collection: Uri, baseDir) = when {
-                    mime.startsWith("video/") -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI to Environment.DIRECTORY_MOVIES
-                    mime.startsWith("audio/") -> MediaStore.Audio.Media.EXTERNAL_CONTENT_URI to Environment.DIRECTORY_MUSIC
-                    mime.startsWith("image/") -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI to Environment.DIRECTORY_PICTURES
-                    else -> MediaStore.Downloads.EXTERNAL_CONTENT_URI to Environment.DIRECTORY_DOWNLOADS
-                }
-                val values = ContentValues().apply {
-                    put(MediaStore.MediaColumns.DISPLAY_NAME, f.name)
-                    put(MediaStore.MediaColumns.MIME_TYPE, mime)
-                    put(MediaStore.MediaColumns.RELATIVE_PATH, "$baseDir/$FOLDER" + if (sub.isNotEmpty()) "/$sub" else "")
-                    put(MediaStore.MediaColumns.IS_PENDING, 1)
-                }
-                val uri = contentResolver.insert(collection, values) ?: return@forEach
-                try {
-                    contentResolver.openOutputStream(uri)!!.use { out -> f.inputStream().use { it.copyTo(out) } }
-                    contentResolver.update(uri, ContentValues().apply {
-                        put(MediaStore.MediaColumns.IS_PENDING, 0)
-                    }, null, null)
-                    f.delete()
-                    count++
-                } catch (e: Exception) {
-                    contentResolver.delete(uri, null, null)
-                    DownloadState.append("No se pudo guardar ${f.name}: ${e.message}")
-                }
+    private val partial = Regex(""".*\.(part|ytdl|temp)$|.*\.f\d+\.\w+$|.*\.part-Frag\d+.*""")
+
+    private fun mimeOf(f: File) =
+        MimeTypeMap.getSingleton().getMimeTypeFromExtension(f.extension.lowercase())
+            ?: "application/octet-stream"
+
+    /** Mueve los archivos terminados al destino elegido y limpia la carpeta temporal. */
+    private fun saveOutputs(tmp: File, tree: Uri?) {
+        val files = tmp.walkTopDown().filter { it.isFile && !partial.matches(it.name) }.toList()
+        if (files.isNotEmpty()) {
+            val base = tree?.let { DocumentFile.fromTreeUri(this, it) }
+            if (tree != null && (base == null || !base.canWrite())) {
+                DownloadState.append(
+                    "⚠ No se puede escribir en la carpeta elegida (¿tarjeta SD retirada?). " +
+                        "Se guardará en la galería."
+                )
             }
+            val n = if (base != null && base.canWrite()) {
+                val n = saveToFolder(tmp, files, base)
+                DownloadState.append("📁 $n archivo(s) guardados en ${MainActivity.describeTree(tree)}")
+                n
+            } else {
+                val n = saveToGallery(tmp, files)
+                DownloadState.append("📁 $n archivo(s) guardados en la galería ($FOLDER)")
+                n
+            }
+            if (n < files.size) DownloadState.append("Quedan ${files.size - n} archivo(s) sin mover; se reintentará en la próxima descarga.")
+        }
         // borra carpetas vacías
-        root.walkBottomUp().filter { it != root && it.isDirectory && it.list().isNullOrEmpty() }.forEach { it.delete() }
+        tmp.walkBottomUp().filter { it != tmp && it.isDirectory && it.list().isNullOrEmpty() }.forEach { it.delete() }
+    }
+
+    /** Destino elegido por el usuario (memoria interna o tarjeta SD), mediante el selector de Android. */
+    private fun saveToFolder(root: File, files: List<File>, base: DocumentFile): Int {
+        var count = 0
+        val dirCache = HashMap<String, DocumentFile>()
+        for (f in files) {
+            val sub = f.parentFile?.relativeTo(root)?.path.orEmpty()
+            try {
+                val dir = dirCache.getOrPut(sub) {
+                    sub.split('/').filter { it.isNotEmpty() }.fold(base) { parent, part ->
+                        parent.findFile(part)?.takeIf { it.isDirectory }
+                            ?: parent.createDirectory(part)
+                            ?: error("no se pudo crear la carpeta $part")
+                    }
+                }
+                dir.findFile(f.name)?.delete()
+                val doc = dir.createFile(mimeOf(f), f.name) ?: error("no se pudo crear el archivo")
+                contentResolver.openOutputStream(doc.uri)!!.use { out -> f.inputStream().use { it.copyTo(out) } }
+                f.delete()
+                count++
+            } catch (e: Exception) {
+                DownloadState.append("No se pudo guardar ${f.name}: ${e.message}")
+            }
+        }
+        return count
+    }
+
+    /** Destino por defecto: la galería (Películas / Música / Imágenes → PerfilDL). */
+    private fun saveToGallery(root: File, files: List<File>): Int {
+        var count = 0
+        for (f in files) {
+            val sub = f.parentFile?.relativeTo(root)?.path.orEmpty()
+            val mime = mimeOf(f)
+            val (collection: Uri, baseDir) = when {
+                mime.startsWith("video/") -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI to Environment.DIRECTORY_MOVIES
+                mime.startsWith("audio/") -> MediaStore.Audio.Media.EXTERNAL_CONTENT_URI to Environment.DIRECTORY_MUSIC
+                mime.startsWith("image/") -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI to Environment.DIRECTORY_PICTURES
+                else -> MediaStore.Downloads.EXTERNAL_CONTENT_URI to Environment.DIRECTORY_DOWNLOADS
+            }
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, f.name)
+                put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "$baseDir/$FOLDER" + if (sub.isNotEmpty()) "/$sub" else "")
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val uri = contentResolver.insert(collection, values) ?: continue
+            try {
+                contentResolver.openOutputStream(uri)!!.use { out -> f.inputStream().use { it.copyTo(out) } }
+                contentResolver.update(uri, ContentValues().apply {
+                    put(MediaStore.MediaColumns.IS_PENDING, 0)
+                }, null, null)
+                f.delete()
+                count++
+            } catch (e: Exception) {
+                contentResolver.delete(uri, null, null)
+                DownloadState.append("No se pudo guardar ${f.name}: ${e.message}")
+            }
+        }
         return count
     }
 
